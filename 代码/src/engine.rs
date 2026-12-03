@@ -1,7 +1,7 @@
 use crate::{
     domain::{Observation, Stop, TILE},
     imaging::{Assembly, decode},
-    net::{HttpFailure, Source, SourceDataError},
+    net::{Source, SourceDataError, status_is},
     storage,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,6 +28,7 @@ pub enum Notice {
     WallpaperUpdated,
     Pruned,
     ArchiveMode { degraded: bool },
+    SourceSwitched,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -92,10 +93,16 @@ pub async fn run_as(
     }
     // Check destination before any download.
     tempfile::NamedTempFile::new_in(directory).context("照片目录不可写")?;
+    let on_switch = || notify(Notice::SourceSwitched);
     let frames = match selection {
         Selection::Latest(grid) => {
             notify(Notice::Stage(Phase::Checking));
-            vec![source.latest(grid, stop).await?]
+            let (observation, _) = source
+                .request(stop, on_switch, async |endpoint| {
+                    endpoint.latest(grid, stop).await
+                })
+                .await?;
+            vec![observation]
         }
         Selection::History(frames) => frames,
     };
@@ -122,10 +129,15 @@ pub async fn run_as(
             continue;
         }
         notify(Notice::Stage(Phase::Downloading));
-        match fetch_frame(&source, observation.clone(), stop, notify).await {
-            Ok(frame) => {
+        let fetched = source
+            .request(stop, on_switch, async |endpoint| {
+                fetch_frame(endpoint, observation.clone(), stop, notify).await
+            })
+            .await;
+        match fetched {
+            Ok((frame, origin)) => {
                 notify(Notice::Stage(Phase::Saving));
-                let saved = storage::save_as(directory, &frame, format, stop)?;
+                let saved = storage::save_from(directory, &frame, format, origin, stop)?;
                 if saved.existing {
                     report.existed += 1;
                 } else {
@@ -137,11 +149,7 @@ pub async fn run_as(
                     existed: saved.existing,
                 });
             }
-            Err(error)
-                if error
-                    .downcast_ref::<HttpFailure>()
-                    .is_some_and(|e| e.0 == 404) =>
-            {
+            Err(error) if status_is(&error, 404) => {
                 report.missing += 1;
                 notify(Notice::Missing(observation));
             }
@@ -185,7 +193,14 @@ async fn fetch_frame(
         let Some(result) = workers.join_next().await else {
             break;
         };
-        let (x, y, bytes) = result.context("下载工作任务异常")??;
+        let (x, y, bytes) = match result.context("下载工作任务异常").and_then(|result| result)
+        {
+            Ok(tile) => tile,
+            Err(error) => {
+                workers.shutdown().await;
+                return Err(error);
+            }
+        };
         stop.check()?;
         let tile = decode(Cursor::new(bytes), TILE)
             .context(SourceDataError("源站分片图像无效"))

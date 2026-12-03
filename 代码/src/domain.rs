@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 pub const PRODUCT: &str = "D531106";
 pub const TILE: u32 = 550;
 pub const ORIGIN: &str = "https://himawari8-dl.nict.go.jp/himawari8/img/D531106";
+pub const KYOTO_ORIGIN: &str = "https://jh190005-4.kudpc.kyoto-u.ac.jp/himawari/img/D531106";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Observation {

@@ -662,6 +662,147 @@ async fn real_http_pipeline_stitches_and_skips_valid_archive() {
     assert_eq!(server.hits.lock().unwrap().len(), 5);
 }
 #[tokio::test]
+async fn forbidden_tile_restarts_whole_frame_on_legacy_and_keeps_it_for_next_job() {
+    let primary_tile = png([255, 0, 0]);
+    let latest = br#"{"date":"2026-10-22 06:00:00","file":"HS_H09_20261022_0600_B13"}"#;
+    let primary = server(move |path| match path {
+        "/latest.json" => Reply::ok(latest.to_vec()),
+        _ if path.ends_with("_0_0.png") => Reply::ok(primary_tile.clone()),
+        _ => Reply {
+            delay: Duration::from_millis(60),
+            ..Reply::error(403)
+        },
+    })
+    .await;
+    let legacy_tile = png([0, 0, 255]);
+    let legacy = server(move |path| match path {
+        "/latest.json" => Reply::ok(latest.to_vec()),
+        _ => Reply::ok(legacy_tile.clone()),
+    })
+    .await;
+    let source = Source::local_with_legacy(&primary.origin, &legacy.origin).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let stop = Stop::default();
+    let switches = std::sync::atomic::AtomicUsize::new(0);
+    let notice = |notice| {
+        if matches!(notice, engine::Notice::SourceSwitched) {
+            switches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let report = engine::run(
+        source.clone(),
+        Selection::Latest(2),
+        dir.path(),
+        false,
+        &stop,
+        &notice,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.saved, 1);
+    let frame = storage::load(&report.last.unwrap(), &stop).unwrap();
+    assert!(frame.pixels().pixels().all(|pixel| pixel.0 == [0, 0, 255]));
+    assert_eq!(legacy.hits.lock().unwrap().len(), 4);
+    let primary_hits = primary.hits.lock().unwrap().len();
+    let report = engine::run(
+        source,
+        Selection::Latest(2),
+        dir.path(),
+        false,
+        &stop,
+        &notice,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.existed, 1);
+    assert_eq!(primary.hits.lock().unwrap().len(), primary_hits);
+    assert_eq!(legacy.hits.lock().unwrap().last().unwrap(), "/latest.json");
+    assert_eq!(switches.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn only_forbidden_triggers_legacy_and_both_forbidden_report_failure() {
+    let missing = server(|_| Reply::error(404)).await;
+    let denied = server(|_| Reply::error(403)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let stop = Stop::default();
+    let source = Source::local_with_legacy(&missing.origin, &denied.origin).unwrap();
+    let result = engine::run(
+        source,
+        Selection::History(vec![observation(1)]),
+        dir.path(),
+        false,
+        &stop,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.missing, 1);
+    assert!(denied.hits.lock().unwrap().is_empty());
+    let source = Source::local_with_legacy(&denied.origin, &denied.origin).unwrap();
+    let error = engine::run(
+        source,
+        Selection::Latest(1),
+        dir.path(),
+        false,
+        &stop,
+        &|_| {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        denied.hits.lock().unwrap().as_slice(),
+        &["/latest.json", "/latest.json"]
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("京都大学 HTTP 403，尝试旧 NICT 也失败")
+    );
+    assert!(crate::net::status_is(&error, 403));
+}
+
+#[tokio::test]
+#[ignore = "Downloads two complete NICT frames into an isolated temporary photo directory"]
+async fn live_kyoto_latest_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = Stop::default();
+    let source = Source::new().unwrap();
+    let historical = std::env::var("LIVE_EARTH_TEST_HISTORY_UTC")
+        .expect("set LIVE_EARTH_TEST_HISTORY_UTC to a published UTC observation")
+        .parse()
+        .unwrap();
+    for selection in [
+        Selection::Latest(8),
+        Selection::History(vec![Observation::new(historical, 8).unwrap()]),
+    ] {
+        let report = engine::run(
+            source.clone(),
+            selection,
+            dir.path(),
+            false,
+            &stop,
+            &|notice| {
+                assert!(!matches!(notice, engine::Notice::SourceSwitched));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((report.saved, report.missing), (1, 0));
+        let path = report.last.unwrap();
+        let frame = storage::load(&path, &stop).unwrap();
+        assert_eq!(frame.pixels().dimensions(), (4400, 4400));
+        let archive = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let note = crate::webp_archive::read_note(archive).unwrap();
+        assert!(note.contains(crate::domain::KYOTO_ORIGIN));
+        println!(
+            "{} 4400x4400, all 64 tiles, archive roundtrip",
+            frame.observation().time
+        );
+    }
+}
+
+#[tokio::test]
 async fn default_capture_reuses_legacy_png_without_network_or_conversion() {
     let dir = tempfile::tempdir().unwrap();
     let stop = Stop::default();

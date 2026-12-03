@@ -777,6 +777,7 @@ fn real_wallpaper_pipeline_restores_desktop() -> Result<()> {
         ..Default::default()
     }));
     let out = real_job(
+        &OnceLock::new(),
         Job {
             prefs,
             data: dir.path().into(),

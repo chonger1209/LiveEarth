@@ -13,7 +13,7 @@ use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
@@ -342,6 +342,9 @@ impl Shared {
                 },
                 false,
             ),
+            Notice::SourceSwitched => {
+                self.record("京都大学返回 HTTP 403，已切换到旧 NICT 下载地址", false)
+            }
             Notice::Pruned => {
                 self.accounting
                     .lock()
@@ -416,12 +419,13 @@ impl Service {
         load: Option<PathBuf>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        let capture = OnceLock::new();
         Self::spawn_with(
             data,
             prefs,
             load,
             wake,
-            Arc::new(real_job),
+            Arc::new(move |job, stop, gate, notify| real_job(&capture, job, stop, gate, notify)),
             Timing::default(),
         )
     }
@@ -607,6 +611,7 @@ impl Service {
 }
 
 fn real_job(
+    capture: &OnceLock<Result<(tokio::runtime::Runtime, Source)>>,
     job: Job,
     stop: &Stop,
     gate: &Arc<Mutex<Gate>>,
@@ -614,13 +619,19 @@ fn real_job(
 ) -> Result<Outcome> {
     let mut out = Outcome::default();
     let path = if let Some(selection) = job.selection {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
+        let (runtime, source) = capture
+            .get_or_init(|| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?;
+                Ok((runtime, Source::new()?))
+            })
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("初始化下载连接失败：{error:#}"))?;
         let trim_latest = matches!(selection, Selection::Latest(_));
         let result = runtime.block_on(engine::run(
-            Source::new()?,
+            source.clone(),
             selection,
             &job.prefs.photos,
             job.refresh,

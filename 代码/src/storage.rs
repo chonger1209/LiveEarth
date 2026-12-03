@@ -1,5 +1,5 @@
 use crate::{
-    domain::{ORIGIN, Observation, PRODUCT, Stop},
+    domain::{KYOTO_ORIGIN, ORIGIN, Observation, PRODUCT, Stop},
     imaging::{Frame, decode},
 };
 use anyhow::{Context, Result, ensure};
@@ -41,6 +41,13 @@ struct Provenance {
     received_utc: String,
     sha256: String,
 }
+impl Provenance {
+    fn is_supported(&self) -> bool {
+        self.schema == 2
+            && self.product == PRODUCT
+            && matches!(self.source.as_str(), ORIGIN | KYOTO_ORIGIN)
+    }
+}
 pub struct Saved {
     pub path: PathBuf,
     pub existing: bool,
@@ -75,10 +82,7 @@ pub fn load(path: &Path, stop: &Stop) -> Result<Frame> {
     let raw = image.note.context("不是 V2 归档：缺少校验信息")?;
     ensure!(raw.len() <= 65536, "归档说明过长");
     let note: Provenance = serde_json::from_str(&raw)?;
-    ensure!(
-        note.schema == 2 && note.product == PRODUCT && note.source == ORIGIN,
-        "归档来源或版本不匹配"
-    );
+    ensure!(note.is_supported(), "归档来源或版本不匹配");
     note.observation.validate()?;
     ensure!(
         image.pixels.dimensions() == (note.observation.side(), note.observation.side()),
@@ -137,6 +141,21 @@ pub fn save_as(
     format: ArchiveFormat,
     stop: &Stop,
 ) -> Result<Saved> {
+    save_from(directory, frame, format, ORIGIN, stop)
+}
+
+pub(crate) fn save_from(
+    directory: &Path,
+    frame: &Frame,
+    format: ArchiveFormat,
+    origin: &str,
+    stop: &Stop,
+) -> Result<Saved> {
+    let source = match origin {
+        ORIGIN | KYOTO_ORIGIN => origin,
+        _ if cfg!(test) => ORIGIN,
+        _ => anyhow::bail!("未知的下载来源"),
+    };
     fs::create_dir_all(directory)?;
     let digest = frame.fingerprint(stop)?;
     for path in candidates(directory, &frame.observation, stop)? {
@@ -156,7 +175,7 @@ pub fn save_as(
         schema: 2,
         product: PRODUCT.into(),
         observation: frame.observation.clone(),
-        source: ORIGIN.into(),
+        source: source.into(),
         received_utc: chrono::Utc::now().to_rfc3339(),
         sha256: digest.clone(),
     };
@@ -345,10 +364,7 @@ pub(crate) fn is_archive(path: &Path) -> bool {
         };
         ensure!(raw.len() <= 65536, "归档说明过大");
         let note: Provenance = serde_json::from_str(&raw)?;
-        ensure!(
-            note.schema == 2 && note.product == PRODUCT && note.source == ORIGIN,
-            "非本程序归档"
-        );
+        ensure!(note.is_supported(), "非本程序归档");
         note.observation.validate()?;
         ensure!(
             path.file_stem()

@@ -1,7 +1,13 @@
-use crate::domain::{ORIGIN, Observation, Stop, metadata};
+use crate::domain::{KYOTO_ORIGIN, ORIGIN, Observation, Stop, metadata};
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, StatusCode};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{sync::Mutex, time::Instant};
 
 #[derive(Debug)]
@@ -45,10 +51,55 @@ pub struct Source {
     client: Client,
     origin: String,
     cooldown: Arc<Mutex<Instant>>,
+    fallback: Option<Arc<Fallback>>,
+}
+struct Fallback {
+    legacy: Source,
+    active: AtomicBool,
 }
 impl Source {
     pub fn new() -> Result<Self> {
-        Self::at(ORIGIN)
+        Ok(Self::at(KYOTO_ORIGIN)?.with_legacy(Self::at(ORIGIN)?))
+    }
+    fn with_legacy(mut self, legacy: Source) -> Self {
+        self.fallback = Some(Arc::new(Fallback {
+            legacy,
+            active: AtomicBool::new(false),
+        }));
+        self
+    }
+    pub(crate) async fn request<T>(
+        &self,
+        stop: &Stop,
+        on_switch: impl FnOnce(),
+        operation: impl AsyncFn(&Source) -> Result<T>,
+    ) -> Result<(T, &str)> {
+        let Some(fallback) = &self.fallback else {
+            return Ok((operation(self).await?, &self.origin));
+        };
+        if fallback.active.load(Ordering::Relaxed) {
+            return Ok((
+                operation(&fallback.legacy)
+                    .await
+                    .context("旧 NICT 下载地址")?,
+                &fallback.legacy.origin,
+            ));
+        }
+        match operation(self).await {
+            Ok(result) => return Ok((result, &self.origin)),
+            Err(error) if status_is(&error, 403) => stop.check()?,
+            Err(error) => return Err(error.context("京都大学下载地址")),
+        }
+        match operation(&fallback.legacy).await {
+            Ok(result) => {
+                fallback.active.store(true, Ordering::Relaxed);
+                on_switch();
+                Ok((result, &fallback.legacy.origin))
+            }
+            Err(error) if status_is(&error, 404) => Err(anyhow::Error::new(HttpFailure(403))
+                .context("京都大学拒绝访问，旧 NICT 返回 HTTP 404")),
+            Err(error) => Err(error.context("京都大学 HTTP 403，尝试旧 NICT 也失败")),
+        }
     }
     fn at(origin: &str) -> Result<Self> {
         let root = reqwest::Url::parse(origin)?;
@@ -73,6 +124,7 @@ impl Source {
                 .build()?,
             origin: origin.trim_end_matches('/').into(),
             cooldown: Arc::new(Mutex::new(Instant::now())),
+            fallback: None,
         })
     }
     #[cfg(test)]
@@ -82,6 +134,10 @@ impl Source {
             "测试只允许回环地址"
         );
         Self::at(origin)
+    }
+    #[cfg(test)]
+    pub(crate) fn local_with_legacy(primary: &str, legacy: &str) -> Result<Self> {
+        Ok(Self::local(primary)?.with_legacy(Self::local(legacy)?))
     }
     pub async fn latest(&self, grid: u32, stop: &Stop) -> Result<Observation> {
         metadata(&self.get("/latest.json", 65536, stop).await?, grid)
@@ -154,6 +210,11 @@ impl Source {
     async fn delay(&self, time: Duration, stop: &Stop) -> Result<()> {
         tokio::select! { _ = stop.cancelled() => bail!("已取消"), _ = tokio::time::sleep(time) => Ok(()) }
     }
+}
+pub(crate) fn status_is(error: &anyhow::Error, status: u16) -> bool {
+    error
+        .downcast_ref::<HttpFailure>()
+        .is_some_and(|failure| failure.0 == status)
 }
 fn same_origin_redirect(origin: &reqwest::Url, next: &reqwest::Url) -> bool {
     origin.scheme() == next.scheme()
