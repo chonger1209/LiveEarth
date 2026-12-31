@@ -17,11 +17,13 @@ use std::{
     fs::{self, File, OpenOptions},
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 mod gui;
 mod guide;
+#[cfg(feature = "acceptance")]
+mod smoke;
 mod widgets;
 use gui::CaptureMode;
 use widgets::{Tone, button};
@@ -34,12 +36,9 @@ struct Options {
     startup: bool,
     #[arg(long, hide = true)]
     open: Option<PathBuf>,
-    #[arg(long, hide = true)]
-    smoke_screenshot: Option<PathBuf>,
-    #[arg(long, hide = true, default_value = "latest")]
-    smoke_view: String,
-    #[arg(long, hide = true)]
-    smoke_compact: bool,
+    #[cfg(feature = "acceptance")]
+    #[command(flatten)]
+    smoke: smoke::Options,
 }
 struct App {
     _instance: File,
@@ -66,9 +65,8 @@ struct App {
     startup_minimized: bool,
     first_frame: bool,
     closing: bool,
-    smoke: Option<PathBuf>,
-    smoke_sent: bool,
-    started: Instant,
+    #[cfg(feature = "acceptance")]
+    smoke: Option<smoke::Screenshot>,
 }
 impl App {
     fn new(
@@ -105,9 +103,6 @@ impl App {
             Ok(v) => prefs.autostart = v,
             Err(e) => notice = Some(format!("自启动状态读取失败：{e}")),
         }
-        if options.smoke_screenshot.is_some() {
-            prefs.automatic = false;
-        }
         let now = Utc::now() - chrono::Duration::minutes(30);
         let now = now
             .with_minute(now.minute() / 10 * 10)
@@ -141,25 +136,20 @@ impl App {
         if let Some(n) = notice {
             service.handle.send(Command::Record(n, true));
         }
-        let startup_minimized =
-            options.startup && prefs.start_minimized && options.smoke_screenshot.is_none();
-        let guide_open = prefs.show_guide_on_start && options.smoke_screenshot.is_none();
+        let startup_minimized = options.startup && prefs.start_minimized;
+        let guide_open = prefs.show_guide_on_start;
         let guide_no_repeat = !prefs.show_guide_on_start;
-        Self {
+        let app = Self {
             _instance: instance,
             photos: prefs.photos.to_string_lossy().into(),
             prefs,
-            mode: if options.smoke_view == "history" {
-                CaptureMode::History
-            } else {
-                CaptureMode::Latest
-            },
+            mode: CaptureMode::Latest,
             from: time.clone(),
             until: time,
             step: 10,
             refresh: false,
-            settings_open: options.smoke_view == "settings",
-            about_open: options.smoke_view == "about",
+            settings_open: false,
+            about_open: false,
             guide_open,
             guide_no_repeat,
             dirty: false,
@@ -174,10 +164,12 @@ impl App {
             startup_minimized,
             first_frame: true,
             closing: false,
-            smoke: options.smoke_screenshot,
-            smoke_sent: false,
-            started: Instant::now(),
-        }
+            #[cfg(feature = "acceptance")]
+            smoke: None,
+        };
+        #[cfg(feature = "acceptance")]
+        let app = options.smoke.prepare(app);
+        app
     }
     fn feedback(&self, message: impl Into<String>, error: bool) {
         self.service
@@ -285,12 +277,7 @@ impl eframe::App for App {
         self.prefs.automatic = s.enabled;
         if ctx.input(|i| i.viewport().close_requested()) && !s.exited {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.prefs.close_to_tray
-                && self.tray.is_some()
-                && !s.exiting
-                && !self.closing
-                && self.smoke.is_none()
-            {
+            if self.prefs.close_to_tray && self.tray.is_some() && !s.exiting && !self.closing {
                 self.submit_settings(None);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
@@ -314,42 +301,15 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        if self.smoke.is_some()
-            && !s.busy
-            && !self.smoke_sent
-            && self.started.elapsed() > Duration::from_secs(3)
+        #[cfg(feature = "acceptance")]
+        if let Some(smoke) = &mut self.smoke
+            && let Some(result) = smoke.capture(ctx, s.busy)
         {
-            self.smoke_sent = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-        }
-        if let Some(path) = &self.smoke {
-            let shot = ctx.input(|i| {
-                i.events.iter().find_map(|e| {
-                    if let egui::Event::Screenshot { image, .. } = e {
-                        Some(image.clone())
-                    } else {
-                        None
-                    }
-                })
-            });
-            if let Some(image) = shot {
-                let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Err(e) = image::save_buffer(
-                    path,
-                    &bytes,
-                    image.size[0] as u32,
-                    image.size[1] as u32,
-                    image::ColorType::Rgba8,
-                ) {
-                    self.feedback(format!("截图失败：{e}"), true);
-                }
-                self.submit_settings(None);
-                self.closing = true;
-                self.service.handle.send(Command::Shutdown);
+            if let Err(e) = result {
+                self.feedback(format!("截图失败：{e}"), true);
             }
+            self.closing = true;
+            self.service.handle.send(Command::Shutdown);
         }
     }
 
@@ -414,7 +374,7 @@ impl eframe::App for App {
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for line in &s.logs {
+                        for line in s.logs.iter() {
                             ui.add(egui::Label::new(egui::RichText::new(line).size(13.)).wrap());
                         }
                     });
@@ -446,9 +406,9 @@ impl eframe::App for App {
                 });
             }
         });
-        self.settings_window(&ctx);
+        self.settings_window(&ctx, &s);
         self.about_window(&ctx);
-        self.guide_window(&ctx);
+        self.guide_window(&ctx, &s);
         // Hidden/minimized windows receive event-driven wakes, not animation ticks.
         if platform::window_visible(self.main_window) {
             ctx.request_repaint_after(Duration::from_millis(
@@ -489,6 +449,10 @@ fn run() -> Result<()> {
             .join("数据"),
     );
     fs::create_dir_all(&data)?;
+    #[cfg(not(feature = "acceptance"))]
+    let window_size = widgets::DEFAULT_WINDOW;
+    #[cfg(feature = "acceptance")]
+    let window_size = options.smoke.window_size(&data)?;
     let instance = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -503,11 +467,7 @@ fn run() -> Result<()> {
             .into_rgba8();
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(if options.smoke_compact {
-                widgets::MIN_WINDOW
-            } else {
-                widgets::DEFAULT_WINDOW
-            })
+            .with_inner_size(window_size)
             .with_min_inner_size(widgets::MIN_WINDOW)
             .with_visible(!options.startup)
             .with_icon(egui::IconData {

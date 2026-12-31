@@ -1,10 +1,13 @@
 [package]
 name = "earthlive-v2"
-version = "2.0.52"
+version = "2.0.53"
 edition = "2024"
 default-run = "LiveEarth"
 license = "MIT"
 description = "Himawari satellite image archiving and Windows wallpaper"
+
+[features]
+acceptance = []
 
 [dependencies]
 anyhow = "1.0.104"

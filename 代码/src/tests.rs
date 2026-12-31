@@ -590,12 +590,19 @@ async fn server(handler: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Serv
                         recorded.lock().unwrap().push(path.to_string());
                         let reply = handler(path);
                         tokio::time::sleep(reply.delay).await;
+                        // An early close after a valid HTTP header simulates a broken response body.
+                        let length = reply.bytes.len();
                         let header = format!(
                             "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
-                            reply.status, reply.bytes.len(), reply.headers,
+                            reply.status, length, reply.headers,
                         );
                         let _ = socket.write_all(header.as_bytes()).await;
-                        let _ = socket.write_all(&reply.bytes).await;
+                        let body = if reply.headers.contains("X-Test-Truncate") {
+                            &reply.bytes[..length / 2]
+                        } else {
+                            &reply.bytes
+                        };
+                        let _ = socket.write_all(body).await;
                     });
                 }
                 Some(_) = connections.join_next() => {}
@@ -604,6 +611,90 @@ async fn server(handler: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Serv
     });
     Server { origin, hits, task }
 }
+pub(crate) async fn local_latest_source() -> (Source, impl Drop) {
+    let pixels = png([8, 12, 16]);
+    let server = server(move |path| match path {
+        "/latest.json" => Reply::ok(br#"{"date":"2026-10-22 06:10:00","file":"PI_H09_20261022_0610_TRC_FLDK_R10_PGPFD.png"}"#.to_vec()),
+        _ => Reply::ok(pixels.clone()),
+    }).await;
+    (Source::local(&server.origin).unwrap(), server)
+}
+
+#[tokio::test]
+async fn interrupted_tile_retries_only_that_tile_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let bytes = png([12, 34, 56]);
+    let failures = AtomicUsize::new(0);
+    let server = server(move |path| {
+        let mut reply = Reply::ok(bytes.clone());
+        if path.ends_with("_1_1.png") && failures.fetch_add(1, Ordering::Relaxed) < 2 {
+            reply.headers = "X-Test-Truncate: 1\r\n".into();
+        }
+        reply
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let stop = Stop::default();
+    let report = engine::run(
+        Source::local(&server.origin).unwrap(),
+        Selection::History(vec![observation(2)]),
+        dir.path(),
+        false,
+        &stop,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    let hits = server.hits.lock().unwrap();
+    assert_eq!(hits.len(), 6);
+    assert_eq!(
+        hits.iter()
+            .filter(|path| path.ends_with("_1_1.png"))
+            .count(),
+        3
+    );
+    assert_eq!(report.saved, 1);
+    let restored = storage::load(report.last.as_ref().unwrap(), &stop).unwrap();
+    assert_eq!(restored.pixels().get_pixel(1099, 1099).0, [12, 34, 56]);
+}
+
+#[tokio::test]
+async fn primary_denied_and_legacy_gap_does_not_end_history() {
+    let primary = server(|_| Reply::error(403)).await;
+    let bytes = png([1, 2, 3]);
+    let legacy = server(move |path| {
+        if path.contains("060000") {
+            Reply::error(404)
+        } else {
+            Reply::ok(bytes.clone())
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = observation(1).time;
+    let frames = domain::range(
+        start,
+        start + chrono::Duration::minutes(10),
+        10,
+        1,
+        Utc::now(),
+    )
+    .unwrap();
+    let source = Source::local_with_legacy(&primary.origin, &legacy.origin).unwrap();
+    let report = engine::run(
+        source,
+        Selection::History(frames),
+        dir.path(),
+        false,
+        &Stop::default(),
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.saved, report.missing), (1, 1));
+    assert!(report.last.unwrap().to_string_lossy().contains("061000Z"));
+}
+
 #[tokio::test]
 async fn real_http_pipeline_stitches_and_skips_valid_archive() {
     let colors = [
@@ -810,11 +901,12 @@ async fn default_capture_reuses_legacy_png_without_network_or_conversion() {
     let old = storage::save(dir.path(), &f, &stop).unwrap().path;
     let bytes = std::fs::read(&old).unwrap();
     let server = server(|_| Reply::error(503)).await;
-    let report = engine::run(
+    let (report, reused) = engine::capture(
         Source::local(&server.origin).unwrap(),
         Selection::History(vec![f.observation().clone()]),
         dir.path(),
         false,
+        storage::ArchiveFormat::Webp,
         &stop,
         &|_| {},
     )
@@ -823,6 +915,9 @@ async fn default_capture_reuses_legacy_png_without_network_or_conversion() {
     assert_eq!(report.existed, 1);
     assert_eq!(report.saved, 0);
     assert_eq!(report.last.unwrap(), old);
+    let reused = reused.unwrap();
+    assert_eq!(reused.digest, f.fingerprint(&stop).unwrap());
+    assert_eq!(reused.frame.pixels(), f.pixels());
     assert_eq!(std::fs::read(&old).unwrap(), bytes);
     assert_eq!(archive_count(dir.path()), 1);
     assert!(server.hits.lock().unwrap().is_empty());

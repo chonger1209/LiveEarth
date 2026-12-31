@@ -277,7 +277,7 @@ mod native {
     fn menu(hwnd: HWND, state: &State) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let enabled = state.handle.snapshot().enabled;
+            let enabled = state.handle.read(|s| s.enabled);
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("打开 LiveEarth"));
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("立即检查最新影像"));
             let _ = AppendMenuW(
@@ -313,10 +313,13 @@ mod native {
                 2 => state.handle.send(Command::CheckNow),
                 3 => state.handle.send(Command::Toggle),
                 4 => {
-                    let Some(prefs) = state.handle.snapshot().preferences else {
+                    let Some(photos) = state
+                        .handle
+                        .read(|s| s.preferences.as_ref().map(|p| p.photos.clone()))
+                    else {
                         return;
                     };
-                    if let Err(e) = open_directory(&prefs.photos) {
+                    if let Err(e) = open_directory(&photos) {
                         state.handle.send(Command::Record(format!("{e:#}"), true));
                     }
                 }
@@ -349,16 +352,16 @@ mod native {
                     return LRESULT(0);
                 }
                 WM_TIMER => {
-                    let snap = state.handle.snapshot();
-                    let tip = format!(
-                        "LiveEarth · {} · {}",
-                        if snap.enabled {
+                    let (tip, hide_minimized) = state.handle.read(|s| {
+                        let mode = if s.enabled {
                             "定时运行"
                         } else {
                             "已停止"
-                        },
-                        snap.status
-                    );
+                        };
+                        let hide = !s.exiting
+                            && s.preferences.as_ref().is_some_and(|p| p.minimize_to_tray);
+                        (format!("LiveEarth · {mode} · {}", s.status), hide)
+                    });
                     let mut previous = state.tip.lock().unwrap_or_else(|p| p.into_inner());
                     if *previous != tip {
                         notify(hwnd, &state, NIM_MODIFY, &tip);
@@ -368,11 +371,7 @@ mod native {
                     let main = HWND(state.main as *mut _);
                     // eframe now processes commands while hidden. Keep visibility in
                     // one queue, and do not repeatedly hide an already hidden window.
-                    if !snap.exiting
-                        && snap
-                            .preferences
-                            .as_ref()
-                            .is_some_and(|p| p.minimize_to_tray)
+                    if hide_minimized
                         && unsafe { IsWindowVisible(main).as_bool() && IsIconic(main).as_bool() }
                     {
                         state

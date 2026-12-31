@@ -1,7 +1,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn guide_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn guide_window(&mut self, ctx: &egui::Context, s: &Snapshot) {
         let mut open = self.guide_open;
         let mut confirm = false;
         egui::Window::new("快速上手")
@@ -26,7 +26,7 @@ impl App {
                 }
                 ui.add_space(12.);
                 ui.separator();
-                ui.add_enabled_ui(self.service.handle.snapshot().accepts_commands() && self.pending.is_none(), |ui| {
+                ui.add_enabled_ui(s.accepts_commands() && self.pending.is_none(), |ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.guide_no_repeat, "不再自动显示");
                         confirm = button(ui, "知道了，开始使用", 170., Tone::Neutral).clicked();

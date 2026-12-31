@@ -96,8 +96,6 @@ impl Source {
                 on_switch();
                 Ok((result, &fallback.legacy.origin))
             }
-            Err(error) if status_is(&error, 404) => Err(anyhow::Error::new(HttpFailure(403))
-                .context("京都大学拒绝访问，旧 NICT 返回 HTTP 404")),
             Err(error) => Err(error.context("京都大学 HTTP 403，尝试旧 NICT 也失败")),
         }
     }
@@ -150,62 +148,70 @@ impl Source {
     }
     pub async fn get(&self, path: &str, limit: usize, stop: &Stop) -> Result<Vec<u8>> {
         let url = format!("{}{path}", self.origin);
-        for attempt in 0..3u32 {
+        // Sending and reading share one budget. Discard only this response on a broken stream.
+        for attempt in 0..3 {
             stop.check()?;
-            let deadline = *self.cooldown.lock().await;
-            tokio::select! { _ = stop.cancelled() => bail!("已取消"), _ = tokio::time::sleep_until(deadline) => {} }
-            let response = tokio::select! {
-                _ = stop.cancelled() => bail!("已取消"),
-                response = self.client.get(&url).send() => response,
-            };
-            let mut response = match response {
-                Ok(value) => value,
-                Err(error) if attempt == 2 => return Err(error).context("请求失败，已尝试 3 次"),
-                Err(_) => {
-                    self.delay(Duration::from_secs(1 << attempt), stop).await?;
-                    continue;
-                }
-            };
-            let status = response.status();
-            if !status.is_success() {
-                if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-                    let delay = response
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok().or_else(|| DateHeader::seconds(v)))
-                        .unwrap_or(2u64 << attempt);
-                    if attempt == 2 || delay > 60 {
-                        return Err(anyhow::Error::new(HttpFailure(status.as_u16()))
-                            .context(RetryDelay(delay)));
-                    }
-                    let mut until = self.cooldown.lock().await;
-                    *until = (*until).max(Instant::now() + Duration::from_secs(delay));
-                    continue;
-                }
-                return Err(HttpFailure(status.as_u16()).into());
-            }
-            if response.content_length().is_some_and(|n| n > limit as u64) {
-                return Err(SourceDataError("源站响应超过大小限制").into());
-            }
-            let mut bytes = Vec::new();
             loop {
-                let chunk = tokio::select! {
-                    _ = stop.cancelled() => bail!("已取消"),
-                    chunk = response.chunk() => chunk.context("读取响应失败")?,
-                };
-                let Some(chunk) = chunk else {
+                let deadline = *self.cooldown.lock().await;
+                if deadline <= Instant::now() {
                     break;
-                };
-                if chunk.len() > limit.saturating_sub(bytes.len()) {
-                    return Err(SourceDataError("源站响应超过大小限制").into());
                 }
-                bytes.extend_from_slice(&chunk);
+                tokio::select! {
+                    _ = stop.cancelled() => bail!("已取消"),
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
             }
-            stop.check()?;
-            return Ok(bytes);
+            let result = tokio::select! {
+                _ = stop.cancelled() => bail!("已取消"),
+                response = self.read_once(&url, limit, attempt) => response,
+            };
+            let error = match result {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => error,
+            };
+            if let Some(delay) = error.downcast_ref::<RetryDelay>() {
+                if attempt == 2 || delay.0 > 60 {
+                    return Err(error);
+                }
+                let mut until = self.cooldown.lock().await;
+                *until = (*until).max(Instant::now() + delay.duration());
+            } else if error.is::<reqwest::Error>() {
+                if attempt == 2 {
+                    return Err(error).context("请求失败，已尝试 3 次");
+                }
+                self.delay(Duration::from_secs(1 << attempt), stop).await?;
+            } else {
+                return Err(error);
+            }
         }
         bail!("请求重试已用尽")
+    }
+    async fn read_once(&self, url: &str, limit: usize, attempt: u32) -> Result<Vec<u8>> {
+        let mut response = self.client.get(url).send().await?;
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            let delay = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok().or_else(|| DateHeader::seconds(v)))
+                .unwrap_or(2u64 << attempt);
+            return Err(anyhow::Error::new(HttpFailure(status.as_u16())).context(RetryDelay(delay)));
+        }
+        if !status.is_success() {
+            return Err(HttpFailure(status.as_u16()).into());
+        }
+        if response.content_length().is_some_and(|n| n > limit as u64) {
+            return Err(SourceDataError("源站响应超过大小限制").into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("读取响应失败")? {
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
+                return Err(SourceDataError("源站响应超过大小限制").into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
     async fn delay(&self, time: Duration, stop: &Stop) -> Result<()> {
         tokio::select! { _ = stop.cancelled() => bail!("已取消"), _ = tokio::time::sleep(time) => Ok(()) }

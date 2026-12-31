@@ -262,8 +262,7 @@ impl App {
         });
     }
 
-    pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
-        let s = self.service.handle.snapshot();
+    pub(super) fn settings_window(&mut self, ctx: &egui::Context, s: &Snapshot) {
         let capture_editable = s.can_configure_capture() && self.picker.is_none();
         egui::Window::new("设置").open(&mut self.settings_open).collapsible(false).resizable(false)
             .default_width(360.).show(ctx, |ui| {

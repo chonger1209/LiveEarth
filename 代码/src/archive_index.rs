@@ -4,10 +4,10 @@ use crate::domain::Stop;
 use anyhow::Result;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::{
+    cell::RefCell,
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
 };
 use windows::{
     Win32::{
@@ -27,8 +27,6 @@ struct Watch {
     buffer: Box<Buffer>,
     pending: bool,
 }
-// The pending request points only to heap allocations. Access is serialized by INDEX.
-unsafe impl Send for Watch {}
 impl Watch {
     fn new(path: &Path) -> Result<Self> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -151,7 +149,11 @@ struct Index {
     #[cfg(test)]
     scans: usize,
 }
-static INDEX: OnceLock<Mutex<Index>> = OnceLock::new();
+// Windows cancels pending directory I/O when its issuing thread exits.
+// The service runs all batches on the same worker, which also drops the watch.
+thread_local! {
+    static INDEX: RefCell<Index> = RefCell::new(Index::default());
+}
 fn archive_name(path: &Path) -> bool {
     let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
         return false;
@@ -254,43 +256,63 @@ impl Index {
         self.watch = None;
     }
 }
-fn index() -> std::sync::MutexGuard<'static, Index> {
-    INDEX
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-}
 pub fn begin_batch(directory: &Path, stop: &Stop) -> Result<Option<bool>> {
-    let mut index = index();
-    if let Err(error) = index.begin_batch_with(directory, stop, Watch::new) {
-        index.invalidate();
-        return Err(error);
-    }
-    Ok(index.mode_change.take())
+    INDEX.with_borrow_mut(|index| {
+        index
+            .begin_batch_with(directory, stop, Watch::new)
+            .inspect_err(|_| index.invalidate())?;
+        Ok(index.mode_change.take())
+    })
 }
 pub fn take_mode_change() -> Option<bool> {
-    index().mode_change.take()
+    INDEX.with_borrow_mut(|index| index.mode_change.take())
+}
+#[cfg(test)]
+pub(crate) fn scans() -> usize {
+    INDEX.with_borrow(|index| index.scans)
+}
+fn query<T>(
+    directory: &Path,
+    stop: &Stop,
+    select: impl FnOnce(&BTreeSet<PathBuf>) -> T,
+) -> Result<T> {
+    INDEX.with_borrow_mut(|index| {
+        index
+            .sync(directory, stop)
+            .inspect_err(|_| index.invalidate())?;
+        Ok(select(&index.files))
+    })
 }
 pub fn files(directory: &Path, stop: &Stop) -> Result<Vec<PathBuf>> {
-    let mut index = index();
-    if let Err(error) = index.sync(directory, stop) {
-        index.invalidate();
-        return Err(error);
-    }
-    Ok(index.files.iter().cloned().collect())
+    query(directory, stop, |files| files.iter().cloned().collect())
+}
+pub fn matching(directory: &Path, prefix: &str, size: &str, stop: &Stop) -> Result<Vec<PathBuf>> {
+    query(directory, stop, |files| {
+        files
+            .range(directory.join(prefix)..)
+            .take_while(|path| {
+                path.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+            })
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains(size))
+            })
+            .cloned()
+            .collect()
+    })
 }
 pub fn record(path: &Path, exists: bool) {
-    let mut index = INDEX
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if path.parent() == Some(index.directory.as_path()) {
+    INDEX.with_borrow_mut(|index| {
+        if path.parent() != Some(index.directory.as_path()) {
+            return;
+        }
         if exists {
             index.files.insert(path.to_owned());
         } else {
             index.files.remove(path);
         }
-    }
+    });
 }
 
 #[cfg(test)]

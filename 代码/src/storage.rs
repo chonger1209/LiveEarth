@@ -53,6 +53,11 @@ pub struct Saved {
     pub existing: bool,
 }
 
+pub(crate) struct Verified {
+    pub frame: Frame,
+    pub digest: String,
+}
+
 pub fn lock(directory: &Path) -> Result<File> {
     fs::create_dir_all(directory).context("创建照片目录失败")?;
     let file = OpenOptions::new()
@@ -64,8 +69,35 @@ pub fn lock(directory: &Path) -> Result<File> {
     file.try_lock().context("另一个任务正在使用此照片目录")?;
     Ok(file)
 }
+pub(crate) fn is_busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<fs::TryLockError>(),
+        Some(fs::TryLockError::WouldBlock)
+    )
+}
+
+pub(crate) async fn lock_for_capture(directory: &Path, stop: &Stop) -> Result<File> {
+    for wait in [1, 2] {
+        stop.check()?;
+        match lock(directory) {
+            Err(error) if is_busy(&error) => {
+                tokio::select! {
+                    _ = stop.cancelled() => anyhow::bail!("已取消"),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {}
+                }
+            }
+            result => return result,
+        }
+    }
+    stop.check()?;
+    lock(directory)
+}
 
 pub fn load(path: &Path, stop: &Stop) -> Result<Frame> {
+    Ok(load_verified(path, stop)?.frame)
+}
+
+pub(crate) fn load_verified(path: &Path, stop: &Stop) -> Result<Verified> {
     stop.check()?;
     ensure!(
         fs::metadata(path)?.len() <= 320 * 1024 * 1024,
@@ -97,19 +129,16 @@ pub fn load(path: &Path, stop: &Stop) -> Result<Frame> {
         frame.fingerprint(stop)? == note.sha256,
         "归档像素或色彩校验失败"
     );
-    Ok(frame)
+    Ok(Verified {
+        frame,
+        digest: note.sha256,
+    })
 }
 
 fn candidates(directory: &Path, observation: &Observation, stop: &Stop) -> Result<Vec<PathBuf>> {
     let prefix = format!("{}_", observation.time.format("%Y%m%dT%H%M%SZ"));
     let size = format!("_{}_{}x{}", PRODUCT, observation.side(), observation.side());
-    let mut paths = Vec::new();
-    for path in crate::archive_index::files(directory, stop)? {
-        let name = path.file_name().unwrap().to_string_lossy();
-        if name.starts_with(&prefix) && name.contains(&size) {
-            paths.push(path);
-        }
-    }
+    let mut paths = crate::archive_index::matching(directory, &prefix, &size, stop)?;
     paths
         .sort_by_cached_key(|p| std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok()));
     Ok(paths)
@@ -119,13 +148,20 @@ pub fn existing(
     observation: &Observation,
     stop: &Stop,
 ) -> Result<Option<PathBuf>> {
+    Ok(find_verified(directory, observation, stop)?.map(|(path, _)| path))
+}
+pub(crate) fn find_verified(
+    directory: &Path,
+    observation: &Observation,
+    stop: &Stop,
+) -> Result<Option<(PathBuf, Verified)>> {
     for path in candidates(directory, observation, stop)? {
         stop.check()?;
-        if let Ok(frame) = load(&path, stop)
-            && frame.observation.time == observation.time
-            && frame.observation.grid == observation.grid
+        if let Ok(verified) = load_verified(&path, stop)
+            && verified.frame.observation.time == observation.time
+            && verified.frame.observation.grid == observation.grid
         {
-            return Ok(Some(path));
+            return Ok(Some((path, verified)));
         }
     }
     stop.check()?;
@@ -160,10 +196,10 @@ pub(crate) fn save_from(
     let digest = frame.fingerprint(stop)?;
     for path in candidates(directory, &frame.observation, stop)? {
         stop.check()?;
-        if let Ok(old) = load(&path, stop)
-            && old.observation.time == frame.observation.time
-            && old.observation.grid == frame.observation.grid
-            && old.fingerprint(stop)? == digest
+        if let Ok(old) = load_verified(&path, stop)
+            && old.frame.observation.time == frame.observation.time
+            && old.frame.observation.grid == frame.observation.grid
+            && old.digest == digest
         {
             return Ok(Saved {
                 path,
@@ -305,6 +341,10 @@ pub fn trim(
         return Ok(());
     }
     let _lease = lock(directory)?;
+    ensure!(
+        keep.parent() == Some(directory) && keep.is_file() && is_archive(keep),
+        "新归档已移动或修改，取消清理"
+    );
     let files = crate::archive_index::files(directory, stop)?;
     let mut count = files.len();
     for path in files {

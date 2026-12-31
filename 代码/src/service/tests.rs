@@ -1,27 +1,147 @@
 use super::*;
 use crate::net::RetryDelay;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+#[test]
+fn damaged_new_file_cannot_trigger_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut prefs = Preferences::new(dir.path());
+    prefs.photo_limit = 1;
+    let stop = Stop::default();
+    let old_frame = imaging::Frame {
+        observation: Observation::new("2026-10-22T06:00:00Z".parse().unwrap(), 1).unwrap(),
+        pixels: image::RgbImage::new(550, 550),
+        colors: imaging::Colors::default(),
+    };
+    let old = storage::save(&prefs.photos, &old_frame, &stop)
+        .unwrap()
+        .path;
+    let mut session = DownloadSession::new().unwrap();
+    let (source, _server) = session
+        .runtime
+        .block_on(crate::tests::local_latest_source());
+    session.source = source;
+    let mut session = Some(session);
+    let job = || {
+        Job::manual(
+            prefs.clone(),
+            dir.path().into(),
+            Selection::Latest(1),
+            false,
+        )
+    };
+    let gate = Arc::new(Mutex::new(Gate::default()));
+    let result = real_job(&mut session, job(), &stop, &gate, &|notice| {
+        if let Notice::Progress { report, .. } = notice {
+            std::fs::write(report.last.unwrap(), b"corrupt after commit").unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert!(old.is_file());
+    let outcome = real_job(&mut session, job(), &stop, &gate, &|_| {}).unwrap();
+    assert!(outcome.preview.is_some());
+    assert!(!old.exists());
+}
+
+#[test]
+fn scheduled_checks_keep_their_phase_and_skip_missed_slots() {
+    let start = Instant::now();
+    let interval = Duration::from_secs(600);
+    for (elapsed, expected) in [(15, 600), (599, 600), (600, 1200), (1310, 1800)] {
+        let now = start + Duration::from_secs(elapsed);
+        assert_eq!(
+            scheduler::next_slot(start, now, interval).unwrap(),
+            start + Duration::from_secs(expected)
+        );
+    }
+}
+
+#[test]
+fn batches_reuse_the_worker_and_directory_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let runner: Runner = Box::new(move |job, stop, _, _| {
+        crate::archive_index::begin_batch(&job.prefs.photos, stop)?;
+        tx.send((thread::current().id(), crate::archive_index::scans()))?;
+        success()
+    });
+    let mut prefs = Preferences::new(dir.path());
+    std::fs::create_dir_all(&prefs.photos).unwrap();
+    prefs.automatic = true;
+    let mut service = Service::spawn_with(
+        dir.path().into(),
+        prefs,
+        None,
+        Arc::new(|| {}),
+        runner,
+        timing(30),
+    );
+    let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(first.1, 1);
+    for _ in 0..2 {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), first);
+    }
+    service.shutdown();
+}
+
+#[test]
+fn temporarily_busy_photo_directory_recovers_without_disabling_automatic() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut prefs = Preferences::new(dir.path());
+    prefs.automatic = true;
+    let lease = storage::lock(&prefs.photos).unwrap();
+    let runner: Runner = Box::new(|job, _, _, _| {
+        let _lease = storage::lock(&job.prefs.photos)?;
+        success()
+    });
+    let mut service = Service::spawn_with(
+        dir.path().into(),
+        prefs,
+        None,
+        Arc::new(|| {}),
+        runner,
+        timing(10000),
+    );
+    until(|| service.handle.snapshot().retrying);
+    drop(lease);
+    until(|| service.handle.snapshot().last_success.is_some());
+    assert!(service.handle.snapshot().enabled);
+    service.shutdown();
+}
 #[test]
 fn session_totals_survive_cancel_and_error_without_counting_reuse() {
     let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let runner: Runner = Arc::new(move |_, stop, _, notify| {
+    let runner: Runner = Box::new(move |_, stop, _, notify| {
         let n = count.fetch_add(1, SeqCst);
         let mut observation = Observation::new("2026-10-23T12:00:00Z".parse().unwrap(), 1).unwrap();
         notify(Notice::Frame(observation.clone()));
         notify(Notice::Stage(Phase::Downloading));
-        notify(Notice::Saved {
-            path: format!("frame-{n}.webp").into(),
-            existed: false,
+        let mut report = Report {
+            saved: 1,
+            ..Default::default()
+        };
+        notify(Notice::Progress {
+            report: report.clone(),
+            missing: None,
         });
-        notify(Notice::Saved {
-            path: "old.png".into(),
-            existed: true,
+        report.existed = 1;
+        notify(Notice::Progress {
+            report: report.clone(),
+            missing: None,
         });
-        notify(Notice::Missing(observation.clone()));
+        report.missing = 1;
+        notify(Notice::Progress {
+            report: report.clone(),
+            missing: Some(observation.clone()),
+        });
         observation.satellite = "H09".into();
-        notify(Notice::Missing(observation));
+        report.missing = 2;
+        notify(Notice::Progress {
+            report,
+            missing: Some(observation),
+        });
         if n == 0 {
             while !stop.is_cancelled() {
                 thread::sleep(Duration::from_millis(2));
@@ -71,7 +191,7 @@ fn session_totals_survive_cancel_and_error_without_counting_reuse() {
         Preferences::new(dir.path()),
         None,
         Arc::new(|| {}),
-        Arc::new(|_, _, _, _| success()),
+        Box::new(|_, _, _, _| success()),
         timing(10000),
     );
     assert_eq!(
@@ -88,12 +208,15 @@ fn automatic_checks_are_quiet_but_wallpaper_updates_are_logged() {
     let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
-    let runner: Runner = Arc::new(move |_, _, _, notify| {
+    let runner: Runner = Box::new(move |_, _, _, notify| {
         let n = c.fetch_add(1, SeqCst);
         notify(Notice::Stage(Phase::Reading));
-        notify(Notice::Saved {
-            path: "existing.webp".into(),
-            existed: true,
+        notify(Notice::Progress {
+            report: Report {
+                existed: 1,
+                ..Default::default()
+            },
+            missing: None,
         });
         if n == 1 {
             notify(Notice::WallpaperUpdated);
@@ -148,7 +271,7 @@ fn retry_indicator_clears_after_recovery_and_stop() {
     let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
-    let runner: Runner = Arc::new(move |_, _, _, _| {
+    let runner: Runner = Box::new(move |_, _, _, _| {
         if c.fetch_add(1, SeqCst) == 0 {
             Err(HttpFailure(503).into())
         } else {
@@ -182,7 +305,7 @@ fn settings_commit_locks_capture_but_allows_window_preferences() {
     let release = Arc::new(AtomicBool::new(false));
     let worker_release = release.clone();
     let (job_tx, job_rx) = mpsc::channel();
-    let runner: Runner = Arc::new(move |job, stop, _, _| {
+    let runner: Runner = Box::new(move |job, stop, _, _| {
         job_tx.send(job.prefs).unwrap();
         while !worker_release.load(SeqCst) {
             stop.check()?;
@@ -292,7 +415,7 @@ fn rejected_settings_never_start_followup_or_replace_accepted_values() {
         original.clone(),
         None,
         Arc::new(|| {}),
-        Arc::new(move |_, _, _, _| {
+        Box::new(move |_, _, _, _| {
             n.fetch_add(1, SeqCst);
             success()
         }),
@@ -333,7 +456,7 @@ fn settings_commit_then_immediate_shutdown_preserves_new_values() {
         original.clone(),
         None,
         Arc::new(|| {}),
-        Arc::new(|_, _, _, _| success()),
+        Box::new(|_, _, _, _| success()),
         timing(10000),
     );
     let mut proposed = original;
@@ -384,7 +507,7 @@ fn feedback_confirms_disk_save_and_surfaces_failure() {
         p.clone(),
         None,
         Arc::new(|| {}),
-        Arc::new(|_, _, _, _| success()),
+        Box::new(|_, _, _, _| success()),
         timing(10000),
     );
     let _ = service.handle.configure(p.clone(), None);
@@ -421,7 +544,7 @@ fn journal_failure_does_not_stop_capture_and_recovers() {
         p.clone(),
         None,
         Arc::new(|| {}),
-        Arc::new(|_, _, _, _| success()),
+        Box::new(|_, _, _, _| success()),
         timing(10000),
     );
     until(|| service.handle.snapshot().last_success.is_some());
@@ -469,7 +592,7 @@ fn schedule_runs_without_gui_and_stop_preserves_manual_capture() {
     let p = Preferences::new(dir.path());
     let calls = Arc::new(Mutex::new(Vec::new()));
     let c = calls.clone();
-    let runner: Runner = Arc::new(move |job, _, _, _| {
+    let runner: Runner = Box::new(move |job, _, _, _| {
         c.lock().unwrap().push(job.automatic);
         success()
     });
@@ -508,7 +631,7 @@ fn manual_job_serializes_auto_and_stop_closes_wallpaper_gate() {
     let r = release.clone();
     let j = jobs.clone();
     let seen = gate_seen.clone();
-    let runner: Runner = Arc::new(move |_, stop, gate, _| {
+    let runner: Runner = Box::new(move |_, stop, gate, _| {
         j.fetch_add(1, SeqCst);
         while !r.load(SeqCst) {
             stop.check()?;
@@ -549,7 +672,7 @@ fn transient_failures_retry_and_recover() {
     p.automatic = true;
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
-    let runner: Runner = Arc::new(move |_, _, _, _| {
+    let runner: Runner = Box::new(move |_, _, _, _| {
         if c.fetch_add(1, SeqCst) < 2 {
             Err(HttpFailure(503).into())
         } else {
@@ -583,7 +706,7 @@ fn disk_error_stops_automatic_without_retry_storm() {
     p.automatic = true;
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
-    let runner: Runner = Arc::new(move |_, _, _, _| {
+    let runner: Runner = Box::new(move |_, _, _, _| {
         c.fetch_add(1, SeqCst);
         Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk denied").into())
     });
@@ -611,7 +734,7 @@ fn missing_preload_does_not_disable_automatic() {
     p.automatic = true;
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
-    let runner: Runner = Arc::new(move |job, _, _, _| {
+    let runner: Runner = Box::new(move |job, _, _, _| {
         c.fetch_add(1, SeqCst);
         if job.load.is_some() {
             Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
@@ -639,7 +762,7 @@ fn resume_cancels_stale_auto_then_checks_once_immediately() {
     p.automatic = true;
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
-    let runner: Runner = Arc::new(move |job, stop, _, _| {
+    let runner: Runner = Box::new(move |job, stop, _, _| {
         assert!(matches!(job.selection, Some(Selection::Latest(_))));
         if c.fetch_add(1, SeqCst) == 0 {
             while !stop.is_cancelled() {
@@ -675,7 +798,7 @@ fn shutdown_cancels_and_joins_worker() {
     let finished = Arc::new(AtomicBool::new(false));
     let a = started.clone();
     let b = finished.clone();
-    let runner: Runner = Arc::new(move |_, stop, _, _| {
+    let runner: Runner = Box::new(move |_, stop, _, _| {
         a.store(true, SeqCst);
         while !stop.is_cancelled() {
             thread::sleep(Duration::from_millis(2));
@@ -777,7 +900,7 @@ fn real_wallpaper_pipeline_restores_desktop() -> Result<()> {
         ..Default::default()
     }));
     let out = real_job(
-        &OnceLock::new(),
+        &mut None,
         Job {
             prefs,
             data: dir.path().into(),
@@ -903,7 +1026,7 @@ fn extreme_retry_after_keeps_scheduler_alive_and_can_be_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let mut prefs = Preferences::new(dir.path());
     prefs.automatic = true;
-    let runner: Runner = Arc::new(|_, _, _, _| {
+    let runner: Runner = Box::new(|_, _, _, _| {
         Err(anyhow::Error::new(HttpFailure(429)).context(RetryDelay(u64::MAX)))
     });
     let mut service = Service::spawn_with(
@@ -933,7 +1056,7 @@ fn source_data_fault_recovers_without_disabling_saved_automatic_setting() {
     settings::save(dir.path(), &prefs).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let runner: Runner = Arc::new(move |_, _, _, _| {
+    let runner: Runner = Box::new(move |_, _, _, _| {
         if count.fetch_add(1, SeqCst) == 0 {
             Err(SourceDataError("临时损坏的源站数据").into())
         } else {
@@ -971,7 +1094,7 @@ fn scheduler_panic_is_visible_and_dead_channel_still_accepts_exit() {
         Preferences::new(dir.path()),
         None,
         wake,
-        Arc::new(|_, _, _, _| success()),
+        Box::new(|_, _, _, _| success()),
         timing(10000),
     );
     until(|| service.join.as_ref().unwrap().is_finished());
@@ -998,7 +1121,7 @@ fn invalid_internal_deadline_reports_failure_instead_of_hanging() {
         prefs,
         None,
         Arc::new(|| {}),
-        Arc::new(|_, _, _, _| success()),
+        Box::new(|_, _, _, _| success()),
         clock,
     );
     until(|| service.handle.snapshot().exited);

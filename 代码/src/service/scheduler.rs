@@ -22,8 +22,7 @@ use std::{
 
 struct ActiveJob {
     stop: Stop,
-    join: JoinHandle<()>,
-    automatic: bool,
+    scheduled: Option<Instant>,
 }
 
 // Only this thread changes scheduling state. The GUI/tray observe Shared snapshots;
@@ -34,9 +33,9 @@ pub(super) struct Scheduler {
     shared: Arc<Shared>,
     gate: Arc<Mutex<Gate>>,
     rx: mpsc::Receiver<Command>,
-    done_tx: Sender<Result<Outcome>>,
+    jobs: Sender<(Job, Stop)>,
+    worker: JoinHandle<()>,
     done_rx: mpsc::Receiver<Result<Outcome>>,
-    runner: Runner,
     timing: Timing,
     enabled: bool,
     exiting: bool,
@@ -53,7 +52,7 @@ impl Scheduler {
         load: Option<PathBuf>,
         shared: Arc<Shared>,
         rx: mpsc::Receiver<Command>,
-        runner: Runner,
+        mut runner: Runner,
         timing: Timing,
     ) -> Self {
         let (done_tx, done_rx) = mpsc::channel();
@@ -65,15 +64,33 @@ impl Scheduler {
             ..Default::default()
         }));
         let queued = load.map(|path| Job::preload(prefs.clone(), data.clone(), path));
+        let (jobs, work) = mpsc::channel::<(Job, Stop)>();
+        let worker_gate = gate.clone();
+        let worker_shared = shared.clone();
+        // Keep the directory watch and download session alive between batches.
+        let worker = thread::spawn(move || {
+            while let Ok((job, stop)) = work.recv() {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runner(job, &stop, &worker_gate, &|notice| {
+                        worker_shared.notice(notice)
+                    })
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("后台任务异常退出；旧照片保留")));
+                if done_tx.send(result).is_err() {
+                    break;
+                }
+                (worker_shared.wake)();
+            }
+        });
         Self {
             data,
             prefs,
             shared,
             gate,
             rx,
-            done_tx,
+            jobs,
+            worker,
             done_rx,
-            runner,
             timing,
             enabled,
             exiting: false,
@@ -95,8 +112,10 @@ impl Scheduler {
             false,
         );
         loop {
-            while let Ok(result) = self.done_rx.try_recv() {
-                self.complete_job(result)?;
+            match self.done_rx.try_recv() {
+                Ok(result) => self.complete_job(result)?,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("后台工作线程异常结束"),
             }
             if self.exiting && self.active.is_none() {
                 return Ok(());
@@ -106,7 +125,7 @@ impl Scheduler {
                 Err(mpsc::RecvTimeoutError::Disconnected) => self.begin_shutdown(),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            self.start_queued();
+            self.start_queued()?;
             self.publish_state();
         }
     }
@@ -152,11 +171,7 @@ impl Scheduler {
     fn complete_job(&mut self, result: Result<Outcome>) -> Result<()> {
         let active = self.active.take().context("完成通知与当前任务状态不一致")?;
         let cancelled = active.stop.is_cancelled();
-        let automatic = active.automatic;
-        active
-            .join
-            .join()
-            .map_err(|_| anyhow::anyhow!("后台工作线程异常结束"))?;
+        let automatic = active.scheduled.is_some();
         let batch = self
             .shared
             .accounting
@@ -170,30 +185,30 @@ impl Scheduler {
                 s.last_check = Some(Utc::now());
             }
         });
+        if (cancelled || result.is_ok())
+            && let Some(slot) = active.scheduled
+        {
+            self.failures = 0;
+            if self.enabled && self.due.is_none() {
+                self.due = Some(next_slot(slot, Instant::now(), self.interval())?);
+            }
+        }
         if cancelled {
             let message = "已取消，已完成照片保留";
             self.shared.record_batch(&batch, message, false);
             self.shared.set_status(message, false);
-            if automatic {
-                self.failures = 0;
-            }
-            if automatic && self.enabled && self.due.is_none() {
-                self.schedule_after(self.interval())?;
-            }
             return Ok(());
         }
         match result {
-            Ok(outcome) => self.complete_success(outcome, batch, automatic),
+            Ok(outcome) => {
+                self.complete_success(outcome, batch, automatic);
+                Ok(())
+            }
             Err(error) => self.complete_failure(error, &batch, automatic),
         }
     }
 
-    fn complete_success(
-        &mut self,
-        outcome: Outcome,
-        mut batch: Batch,
-        automatic: bool,
-    ) -> Result<()> {
+    fn complete_success(&mut self, outcome: Outcome, mut batch: Batch, automatic: bool) {
         if let Some(preview) = outcome.preview {
             self.prefs.last = Some(preview.path.clone());
             self.save_preferences();
@@ -210,13 +225,6 @@ impl Scheduler {
                 s.error = true;
             });
         }
-        if automatic {
-            self.failures = 0;
-            if self.enabled {
-                self.schedule_after(self.interval())?;
-            }
-        }
-        Ok(())
     }
 
     fn record_report(
@@ -399,7 +407,7 @@ impl Scheduler {
                     self.due = Some(Instant::now());
                 }
                 if let Some(active) = &self.active
-                    && active.automatic
+                    && active.scheduled.is_some()
                 {
                     active.stop.cancel();
                 }
@@ -427,33 +435,27 @@ impl Scheduler {
         self.shared.edit(|s| s.exiting = true);
     }
 
-    fn start_queued(&mut self) {
+    fn start_queued(&mut self) -> Result<()> {
         if self.exiting || self.active.is_some() {
-            return;
+            return Ok(());
         }
         if self.queued.is_none()
             && self.enabled
             && self.due.is_some_and(|due| Instant::now() >= due)
         {
             self.queued = Some(Job::automatic(self.prefs.clone(), self.data.clone()));
-            self.due = None;
         }
         let Some(job) = self.queued.take() else {
-            return;
+            return Ok(());
         };
-        let automatic = job.automatic;
+        let scheduled = if job.automatic { self.due.take() } else { None };
         let stop = Stop::default();
-        let worker_stop = stop.clone();
-        let runner = self.runner.clone();
-        let gate = self.gate.clone();
-        let shared = self.shared.clone();
-        let done = self.done_tx.clone();
-        shared
+        self.shared
             .accounting
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .batch = Batch::default();
-        shared.edit(|s| {
+        self.shared.edit(|s| {
             s.busy = true;
             s.error = false;
             s.phase = if job.load.is_some() {
@@ -463,19 +465,11 @@ impl Scheduler {
             };
             s.status = s.phase.label().into();
         });
-        let join = thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                runner(job, &worker_stop, &gate, &|notice| shared.notice(notice))
-            }))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("后台任务异常退出；旧照片保留")));
-            let _ = done.send(result);
-            (shared.wake)();
-        });
-        self.active = Some(ActiveJob {
-            stop,
-            join,
-            automatic,
-        });
+        self.jobs
+            .send((job, stop.clone()))
+            .context("后台工作线程已退出")?;
+        self.active = Some(ActiveJob { stop, scheduled });
+        Ok(())
     }
 
     fn publish_state(&self) {
@@ -490,12 +484,13 @@ impl Scheduler {
         });
     }
 
-    pub(super) fn finish(&mut self, result: Result<()>) {
+    pub(super) fn finish(mut self, result: Result<()>) {
         self.gate.lock().unwrap_or_else(|p| p.into_inner()).enabled = false;
         if let Some(active) = self.active.take() {
             active.stop.cancel();
-            let _ = active.join.join();
         }
+        drop(self.jobs);
+        let _ = self.worker.join();
         self.exiting |= self
             .rx
             .try_iter()
@@ -517,6 +512,15 @@ impl Scheduler {
             s.next_check = None;
         });
     }
+}
+
+// Anchor to the scheduled slot. Skip elapsed intervals without a catch-up burst.
+pub(super) fn next_slot(slot: Instant, now: Instant, interval: Duration) -> Result<Instant> {
+    anyhow::ensure!(!interval.is_zero(), "抓取间隔不能为零");
+    let elapsed = now.saturating_duration_since(slot);
+    let remainder = elapsed.as_nanos() % interval.as_nanos();
+    let wait = interval - Duration::from_nanos(remainder.try_into()?);
+    now.checked_add(wait).context("下次检查时间超出系统范围")
 }
 
 fn retry_delay(error: &anyhow::Error, failures: u32, base: Duration) -> Duration {

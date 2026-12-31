@@ -13,7 +13,7 @@ use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
@@ -54,7 +54,7 @@ pub struct Snapshot {
     pub last_check: Option<DateTime<Utc>>,
     pub last_success: Option<DateTime<Utc>>,
     pub preview: Option<Arc<Preview>>,
-    pub logs: VecDeque<String>,
+    pub logs: Arc<VecDeque<String>>,
     pub feedback: Option<Feedback>,
     pub log_error: Option<String>,
 }
@@ -76,7 +76,7 @@ impl Default for Snapshot {
             last_check: None,
             last_success: None,
             preview: None,
-            logs: VecDeque::new(),
+            logs: Arc::default(),
             feedback: None,
             log_error: None,
         }
@@ -169,10 +169,9 @@ impl Batch {
             format!("｜影像 {} UTC", o.time.format("%m-%d %H:%M"))
         });
         let today = today.map_or_else(|| "不可用".into(), |total| total.to_string());
+        let counts = journal::counts(self.report.saved, &today, self.report.missing);
         format!(
-            "{result}{time}｜新增 {}｜今日累计 {today}｜缺失 {}{}{}｜耗时 {:.1} 秒",
-            self.report.saved,
-            self.report.missing,
+            "{result}{time}{counts}{}{}｜耗时 {:.1} 秒",
             if self.wallpaper_updated {
                 "｜壁纸已更新"
             } else {
@@ -256,18 +255,18 @@ impl Shared {
             .record(time, error, saved, message);
         let failure = written.err().map(|e| format!("日志文件操作失败：{e}"));
         self.edit(|s| {
-            s.logs.push_back(line);
+            let logs = Arc::make_mut(&mut s.logs);
+            logs.push_back(line);
             if failure != s.log_error {
                 if let Some(e) = &failure {
-                    s.logs.push_back(journal::line(time, e, true));
+                    logs.push_back(journal::line(time, e, true));
                 } else if s.log_error.is_some() {
-                    s.logs
-                        .push_back(journal::line(time, "日志文件写入已恢复", false));
+                    logs.push_back(journal::line(time, "日志文件写入已恢复", false));
                 }
             }
             s.log_error = failure;
-            while s.logs.len() > 300 {
-                s.logs.pop_front();
+            while logs.len() > 300 {
+                logs.pop_front();
             }
         });
     }
@@ -299,14 +298,6 @@ impl Shared {
                 s.phase = phase;
                 s.status = phase.label().into();
             }),
-            Notice::Planned(count) => {
-                self.accounting
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .batch
-                    .report
-                    .planned = count;
-            }
             Notice::Frame(observation) => {
                 self.accounting
                     .lock()
@@ -314,26 +305,24 @@ impl Shared {
                     .batch
                     .observation = Some(observation);
             }
-            Notice::Missing(observation) => {
+            Notice::Progress { report, missing } => {
                 let mut a = self.accounting.lock().unwrap_or_else(|p| p.into_inner());
-                a.batch.report.missing += 1;
-                a.missing.insert((observation.time, observation.grid));
-                self.edit(|s| s.missing = a.missing.len());
+                let added = report.saved.saturating_sub(a.batch.report.saved);
+                a.batch.report = report;
+                if let Some(observation) = missing {
+                    a.missing.insert((observation.time, observation.grid));
+                }
+                let gaps = a.missing.len();
+                drop(a);
+                self.edit(|s| {
+                    s.saved += added as u64;
+                    s.missing = gaps;
+                });
             }
             Notice::Tiles { done, total } => self.edit(|s| {
                 s.phase = Phase::Downloading;
                 s.status = format!("下载与拼接分片 {done}/{total}");
             }),
-            Notice::Saved { path, existed } => {
-                let mut a = self.accounting.lock().unwrap_or_else(|p| p.into_inner());
-                a.batch.report.last = Some(path);
-                if existed {
-                    a.batch.report.existed += 1;
-                } else {
-                    a.batch.report.saved += 1;
-                    self.edit(|s| s.saved += 1);
-                }
-            }
             Notice::ArchiveMode { degraded } => self.record(
                 if degraded {
                     "目录通知不可用，已降级为每批任务扫描一次，批内复用清单"
@@ -401,11 +390,11 @@ impl Handle {
         }
     }
     pub fn snapshot(&self) -> Snapshot {
-        self.shared
-            .value
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.read(Clone::clone)
+    }
+    pub(crate) fn read<T>(&self, select: impl FnOnce(&Snapshot) -> T) -> T {
+        let state = self.shared.value.lock().unwrap_or_else(|p| p.into_inner());
+        select(&state)
     }
 }
 pub struct Service {
@@ -419,13 +408,15 @@ impl Service {
         load: Option<PathBuf>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let capture = OnceLock::new();
+        let mut capture = None;
         Self::spawn_with(
             data,
             prefs,
             load,
             wake,
-            Arc::new(move |job, stop, gate, notify| real_job(&capture, job, stop, gate, notify)),
+            Box::new(move |job, stop, gate, notify| {
+                real_job(&mut capture, job, stop, gate, notify)
+            }),
             Timing::default(),
         )
     }
@@ -488,10 +479,8 @@ struct Outcome {
     preview: Option<Arc<Preview>>,
     warning: Option<String>,
 }
-type Runner = Arc<
-    dyn Fn(Job, &Stop, &Arc<Mutex<Gate>>, &(dyn Fn(Notice) + Sync)) -> Result<Outcome>
-        + Send
-        + Sync,
+type Runner = Box<
+    dyn FnMut(Job, &Stop, &Arc<Mutex<Gate>>, &(dyn Fn(Notice) + Sync)) -> Result<Outcome> + Send,
 >;
 #[derive(Clone, Copy)]
 struct Timing {
@@ -516,6 +505,8 @@ pub(crate) enum Fault {
 }
 pub(crate) fn classify(error: &anyhow::Error) -> Fault {
     if error.downcast_ref::<SourceDataError>().is_some()
+        || storage::is_busy(error)
+        || error.is::<DownloadInitError>()
         || error.downcast_ref::<reqwest::Error>().is_some()
         || error
             .downcast_ref::<HttpFailure>()
@@ -610,121 +601,172 @@ impl Service {
     }
 }
 
-fn real_job(
-    capture: &OnceLock<Result<(tokio::runtime::Runtime, Source)>>,
-    job: Job,
-    stop: &Stop,
-    gate: &Arc<Mutex<Gate>>,
-    notify: &(dyn Fn(Notice) + Sync),
-) -> Result<Outcome> {
-    let mut out = Outcome::default();
-    let path = if let Some(selection) = job.selection {
-        let (runtime, source) = capture
-            .get_or_init(|| {
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()?;
-                Ok((runtime, Source::new()?))
-            })
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("初始化下载连接失败：{error:#}"))?;
-        let trim_latest = matches!(selection, Selection::Latest(_));
-        let result = runtime.block_on(engine::run(
-            source.clone(),
+struct DownloadSession {
+    runtime: tokio::runtime::Runtime,
+    source: Source,
+}
+
+#[derive(Debug)]
+struct DownloadInitError;
+impl std::fmt::Display for DownloadInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("初始化下载连接失败")
+    }
+}
+
+impl DownloadSession {
+    fn new() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            runtime,
+            source: Source::new()?,
+        })
+    }
+
+    fn capture(
+        &self,
+        job: &Job,
+        selection: Selection,
+        stop: &Stop,
+        notify: &(dyn Fn(Notice) + Sync),
+    ) -> Result<(Report, Option<storage::Verified>)> {
+        let result = self.runtime.block_on(engine::capture(
+            self.source.clone(),
             selection,
             &job.prefs.photos,
             job.refresh,
+            storage::ArchiveFormat::Webp,
             stop,
             notify,
         ));
         if let Some(degraded) = crate::archive_index::take_mode_change() {
             notify(Notice::ArchiveMode { degraded });
         }
-        let report = result?;
-        if trim_latest
-            && report.saved > 0
-            && job.prefs.photo_limit > 0
-            && let Some(keep) = &report.last
-            && let Err(e) =
-                storage::trim(&job.prefs.photos, job.prefs.photo_limit, keep, stop, || {
-                    notify(Notice::Pruned)
-                })
-        {
-            stop.check()?;
-            out.warning = Some(format!("原图已保存，清理旧图失败：{e:#}"));
-        }
-        if let Some(degraded) = crate::archive_index::take_mode_change() {
-            notify(Notice::ArchiveMode { degraded });
-        }
-        let last = report.last.clone();
+        result
+    }
+}
+
+fn real_job(
+    session: &mut Option<DownloadSession>,
+    mut job: Job,
+    stop: &Stop,
+    gate: &Arc<Mutex<Gate>>,
+    notify: &(dyn Fn(Notice) + Sync),
+) -> Result<Outcome> {
+    let mut out = Outcome::default();
+    let trim_latest = matches!(job.selection, Some(Selection::Latest(_)));
+    let (path, reused) = if let Some(selection) = job.selection.take() {
+        let session = match session {
+            Some(session) => session,
+            None => session.insert(DownloadSession::new().context(DownloadInitError)?),
+        };
+        let (report, reused) = session.capture(&job, selection, stop, notify)?;
+        let path = report.last.clone();
         out.report = Some(report);
-        last
+        (path, reused)
     } else {
-        job.load
+        (job.load.take(), None)
     };
     let Some(path) = path else { return Ok(out) };
     notify(Notice::Stage(Phase::Reading));
-    let frame = storage::load(&path, stop)?;
-    if job.automatic {
-        let (allowed, zoom, revision) = {
-            let g = gate.lock().unwrap_or_else(|p| p.into_inner());
-            (g.enabled && g.apply, g.zoom, g.revision)
-        };
-        if allowed {
-            let result = (|| -> Result<()> {
-                let screen = desktop::primary_size()?;
-                let key = (frame.fingerprint(stop)?, zoom, screen);
-                if gate
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .last_applied
-                    .as_ref()
-                    == Some(&key)
-                {
-                    return Ok(());
-                }
-                notify(Notice::Stage(Phase::Wallpaper));
-                let pixels = imaging::compose(&frame, screen.0, screen.1, zoom, stop)?;
-                let mut g = gate.lock().unwrap_or_else(|p| p.into_inner());
-                if !g.enabled || !g.apply || g.revision != revision {
-                    return Ok(());
-                }
-                let bmp = job.data.join("wallpaper-A.bmp");
-                storage::write_bmp(&bmp, &pixels, true, stop)?;
-                stop.publish(|| desktop::apply(&bmp))
-                    .context("设置桌面壁纸失败")?;
-                g.last_applied = Some(key);
-                notify(Notice::WallpaperUpdated);
-                Ok(())
-            })();
-            if let Err(e) = result {
-                stop.check()?;
-                out.warning = Some(format!(
-                    "{}原图已保存，壁纸未更新：{e:#}",
-                    out.warning
-                        .take()
-                        .map(|w| format!("{w}；"))
-                        .unwrap_or_default()
-                ));
-            }
+    let verified = match reused {
+        Some(verified) => verified,
+        None => storage::load_verified(&path, stop)?,
+    };
+    if trim_latest && job.prefs.photo_limit > 0 && out.report.as_ref().is_some_and(|r| r.saved > 0)
+    {
+        let result = storage::trim(
+            &job.prefs.photos,
+            job.prefs.photo_limit,
+            &path,
+            stop,
+            || notify(Notice::Pruned),
+        );
+        if let Some(degraded) = crate::archive_index::take_mode_change() {
+            notify(Notice::ArchiveMode { degraded });
+        }
+        if let Err(e) = result {
+            stop.check()?;
+            out.warning = Some(format!("原图已保存，清理旧图失败：{e:#}"));
         }
     }
+    if job.automatic
+        && let Err(e) = apply_wallpaper(&job, &verified, stop, gate, notify)
+    {
+        stop.check()?;
+        let previous = out
+            .warning
+            .take()
+            .map_or(String::new(), |w| format!("{w}；"));
+        out.warning = Some(format!("{previous}原图已保存，壁纸未更新：{e:#}"));
+    }
+    out.preview = Some(Arc::new(make_preview(path, verified.frame, stop)?));
+    Ok(out)
+}
+
+fn apply_wallpaper(
+    job: &Job,
+    verified: &storage::Verified,
+    stop: &Stop,
+    gate: &Mutex<Gate>,
+    notify: &(dyn Fn(Notice) + Sync),
+) -> Result<()> {
+    let (zoom, revision) = {
+        let g = gate.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.enabled || !g.apply {
+            return Ok(());
+        }
+        (g.zoom, g.revision)
+    };
+    let screen = desktop::primary_size()?;
+    let key = (verified.digest.clone(), zoom, screen);
+    if gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .last_applied
+        .as_ref()
+        == Some(&key)
+    {
+        return Ok(());
+    }
+    notify(Notice::Stage(Phase::Wallpaper));
+    let pixels = imaging::compose(&verified.frame, screen.0, screen.1, zoom, stop)?;
+    let mut g = gate.lock().unwrap_or_else(|p| p.into_inner());
+    if !g.enabled || !g.apply || g.revision != revision {
+        return Ok(());
+    }
+    let bmp = job.data.join("wallpaper-A.bmp");
+    storage::write_bmp(&bmp, &pixels, true, stop)?;
+    stop.publish(|| desktop::apply(&bmp))
+        .context("设置桌面壁纸失败")?;
+    g.last_applied = Some(key);
+    drop(g);
+    notify(Notice::WallpaperUpdated);
+    Ok(())
+}
+
+fn make_preview(path: PathBuf, frame: imaging::Frame, stop: &Stop) -> Result<Preview> {
+    stop.check()?;
     let pixels = image::imageops::thumbnail(frame.pixels(), 1100, 1100);
     stop.check()?;
-    out.preview = Some(Arc::new(Preview {
+    Ok(Preview {
         pixels,
         observation: frame.observation().clone(),
         bytes: std::fs::metadata(&path)?.len(),
-        format: if path.extension().is_some_and(|e| e == "webp") {
+        format: if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+        {
             "WebP 无损"
         } else {
             "PNG"
         }
         .into(),
         path,
-    }));
-    Ok(out)
+    })
 }
 
 #[cfg(test)]

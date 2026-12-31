@@ -93,16 +93,34 @@ fn count_saved(path: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
+const SAVED: &str = "新增 ";
+const DAILY: &str = "今日累计 ";
+const MISSING: &str = "缺失 ";
+
+pub(crate) fn counts(saved: usize, today: &str, missing: usize) -> String {
+    format!("｜{SAVED}{saved}｜{DAILY}{today}｜{MISSING}{missing}")
+}
+
+// Only parse complete batch records. Keep aliases for existing daily logs.
 fn saved_in_record(bytes: &[u8]) -> Option<u64> {
     let record = std::str::from_utf8(bytes.strip_suffix(b"\n")?).ok()?;
-    let (_, fields) = record.rsplit_once("｜新增 ")?;
-    let mut fields = fields.split('｜');
-    let saved = fields.next()?.parse().ok()?;
-    let middle = fields.next()?;
-    let missing = fields.next()?;
-    ((middle.starts_with("已有 ") || middle.starts_with("今日累计 "))
-        && missing.starts_with("缺失 "))
-    .then_some(saved)
+    let (_, fields) = record.trim_end().split_once('｜')?;
+    let mut saved = None;
+    let mut summary = false;
+    let mut missing = false;
+    for field in fields.rsplit('｜') {
+        summary |= field.starts_with(DAILY) || field.starts_with("已有 ");
+        missing |= field
+            .strip_prefix(MISSING)
+            .is_some_and(|s| s.parse::<u64>().is_ok());
+        if let Some(value) = field.strip_prefix(SAVED) {
+            saved = value.parse().ok();
+        }
+        if saved.is_some() && missing && summary {
+            return saved;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -112,15 +130,19 @@ mod tests {
 
     fn batch(log: &mut DailyLog, time: DateTime<Utc>, saved: usize) -> String {
         let (record, written) = log.record(time, false, Some(saved), |total| {
-            format!(
-                "抓取完成｜新增 {saved}｜今日累计 {}｜缺失 0",
-                total.unwrap()
-            )
+            format!("抓取完成{}", counts(saved, &total.unwrap().to_string(), 0))
         });
         written.unwrap();
         record
     }
 
+    #[test]
+    fn daily_count_uses_batch_fields_independent_of_prose_and_order() {
+        let line = "换了文案｜今日累计 17｜缺失 2｜已更新桌面｜新增 3\r\n";
+        assert_eq!(saved_in_record(line.as_bytes()), Some(3));
+        assert_eq!(saved_in_record(line.trim_end().as_bytes()), None);
+        assert_eq!(saved_in_record("普通日志｜新增 3\n".as_bytes()), None);
+    }
     #[test]
     fn midnight_append_restart_delete_and_directory_change() {
         let dir = tempfile::tempdir().unwrap();

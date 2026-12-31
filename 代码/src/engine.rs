@@ -20,14 +20,20 @@ pub enum Selection {
 #[derive(Clone, Debug)]
 pub enum Notice {
     Stage(Phase),
-    Planned(usize),
     Frame(Observation),
-    Tiles { done: usize, total: usize },
-    Saved { path: PathBuf, existed: bool },
-    Missing(Observation),
+    Tiles {
+        done: usize,
+        total: usize,
+    },
+    Progress {
+        report: Report,
+        missing: Option<Observation>,
+    },
     WallpaperUpdated,
     Pruned,
-    ArchiveMode { degraded: bool },
+    ArchiveMode {
+        degraded: bool,
+    },
     SourceSwitched,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,7 +93,20 @@ pub async fn run_as(
     stop: &Stop,
     notify: &(dyn Fn(Notice) + Sync),
 ) -> Result<Report> {
-    let _lease = storage::lock(directory)?;
+    let (report, _) = capture(source, selection, directory, refresh, format, stop, notify).await?;
+    Ok(report)
+}
+
+pub(crate) async fn capture(
+    source: Source,
+    selection: Selection,
+    directory: &Path,
+    refresh: bool,
+    format: storage::ArchiveFormat,
+    stop: &Stop,
+    notify: &(dyn Fn(Notice) + Sync),
+) -> Result<(Report, Option<storage::Verified>)> {
+    let _lease = storage::lock_for_capture(directory, stop).await?;
     if let Some(degraded) = crate::archive_index::begin_batch(directory, stop)? {
         notify(Notice::ArchiveMode { degraded });
     }
@@ -114,57 +133,64 @@ pub async fn run_as(
         planned: frames.len(),
         ..Default::default()
     };
-    notify(Notice::Planned(report.planned));
+    let mut reused = None;
     for (index, observation) in frames.into_iter().enumerate() {
         stop.check()?;
         observation.validate()?;
         notify(Notice::Frame(observation.clone()));
-        if !refresh && let Some(path) = storage::existing(directory, &observation, stop)? {
-            report.existed += 1;
-            report.last = Some(path.clone());
-            notify(Notice::Saved {
+        let saved = if !refresh
+            && let Some((path, verified)) = storage::find_verified(directory, &observation, stop)?
+        {
+            // Retain only the final frame. Never hold a previous canvas during a download.
+            if index + 1 == report.planned {
+                reused = Some(verified);
+            }
+            storage::Saved {
                 path,
-                existed: true,
-            });
-            continue;
-        }
-        notify(Notice::Stage(Phase::Downloading));
-        let fetched = source
-            .request(stop, on_switch, async |endpoint| {
-                fetch_frame(endpoint, observation.clone(), stop, notify).await
-            })
-            .await;
-        match fetched {
-            Ok((frame, origin)) => {
-                notify(Notice::Stage(Phase::Saving));
-                let saved = storage::save_from(directory, &frame, format, origin, stop)?;
-                if saved.existing {
-                    report.existed += 1;
-                } else {
-                    report.saved += 1;
+                existing: true,
+            }
+        } else {
+            notify(Notice::Stage(Phase::Downloading));
+            let fetched = source
+                .request(stop, on_switch, async |endpoint| {
+                    fetch_frame(endpoint, observation.clone(), stop, notify).await
+                })
+                .await;
+            let (frame, origin) = match fetched {
+                Ok(value) => value,
+                Err(error) if status_is(&error, 404) => {
+                    report.missing += 1;
+                    notify(Notice::Progress {
+                        report: report.clone(),
+                        missing: Some(observation),
+                    });
+                    continue;
                 }
-                report.last = Some(saved.path.clone());
-                notify(Notice::Saved {
-                    path: saved.path,
-                    existed: saved.existing,
-                });
-            }
-            Err(error) if status_is(&error, 404) => {
-                report.missing += 1;
-                notify(Notice::Missing(observation));
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("剩余 {} 张未完成，已存照片保留", report.planned - index)
-                });
-            }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("剩余 {} 张未完成，已存照片保留", report.planned - index)
+                    });
+                }
+            };
+            notify(Notice::Stage(Phase::Saving));
+            storage::save_from(directory, &frame, format, origin, stop)?
+        };
+        if saved.existing {
+            report.existed += 1;
+        } else {
+            report.saved += 1;
         }
+        report.last = Some(saved.path);
+        notify(Notice::Progress {
+            report: report.clone(),
+            missing: None,
+        });
     }
     if let Some(degraded) = crate::archive_index::take_mode_change() {
         notify(Notice::ArchiveMode { degraded });
     }
     stop.check()?;
-    Ok(report)
+    Ok((report, reused))
 }
 
 async fn fetch_frame(
